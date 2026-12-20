@@ -28,73 +28,47 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Build OpenCore
+      - name: Configure automatic EFI export
+        working-directory: oclp
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          p = Path("opencore_legacy_patcher/efi_builder/build.py")
+          with p.open("a") as f:
+              f.write("""
+                  import os
+                  destination = Path(os.environ["GITHUB_WORKSPACE"]) / "usb-files"
+                  shutil.copytree(
+                      self.constants.opencore_release_folder,
+                      destination,
+                      dirs_exist_ok=True
+                  )
+                  logging.info(f"EFI exported to {destination}")
+          """)
+          PY
+
+      - name: Build and export OpenCore
         working-directory: oclp
         run: |
           python -u OpenCore-Patcher-GUI.command \
             --build --model MacBookPro8,1
 
-      - name: Locate and prepare USB files
-        shell: bash
+      - name: Verify exported files
         run: |
           set -euxo pipefail
+          find usb-files -maxdepth 4 -type f
 
-          echo "Searching for generated OpenCore files"
+          test -f usb-files/EFI/OC/OpenCore.efi
+          test -f usb-files/EFI/OC/config.plist
 
-          find "$GITHUB_WORKSPACE" \
-            \( -name config.plist \
-            -o -name OpenCore.efi \
-            -o -name BOOTx64.efi \) -print
-
-          ROOT=""
-
-          while IFS= read -r CONFIG; do
-            CANDIDATE="$(dirname "$(dirname "$(dirname "$CONFIG")")")"
-
-            if [ -f "$CANDIDATE/EFI/OC/OpenCore.efi" ] &&
-               [ -f "$CANDIDATE/EFI/BOOT/BOOTx64.efi" ]; then
-              ROOT="$CANDIDATE"
-              break
-            fi
-          done < <(find "$GITHUB_WORKSPACE" \
-            -type f -path '*/EFI/OC/config.plist')
-
-          if [ -z "$ROOT" ]; then
-            echo "::error::No complete generated OpenCore EFI found"
-            find "$GITHUB_WORKSPACE/oclp" \
-              -maxdepth 4 -type d -print
+          if [ ! -f usb-files/EFI/BOOT/BOOTx64.efi ] &&
+             [ ! -f usb-files/System/Library/CoreServices/boot.efi ]; then
+            echo "::error::Missing boot loader"
             exit 1
           fi
 
-          echo "Located OpenCore at: $ROOT"
-
-          mkdir -p usb-files
-          cp -R "$ROOT/EFI" usb-files/
-
-          if [ -d "$ROOT/System" ]; then
-            cp -R "$ROOT/System" usb-files/
-          fi
-
-          if [ -f "$ROOT/boot.efi" ]; then
-            cp "$ROOT/boot.efi" usb-files/
-          fi
-
-          for FILE in \
-            EFI/BOOT/BOOTx64.efi \
-            EFI/OC/OpenCore.efi \
-            EFI/OC/config.plist
-          do
-            if [ ! -f "usb-files/$FILE" ]; then
-              echo "::error::Missing $FILE"
-              exit 1
-            fi
-            echo "Verified: $FILE"
-          done
-
           plutil -lint usb-files/EFI/OC/config.plist
-
-          echo "USB files prepared successfully"
-          du -sh usb-files
 
       - name: Upload OpenCore files
         uses: actions/upload-artifact@v4

@@ -1,0 +1,71 @@
+name: Build Monterey OpenCore
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download OCLP 1.5.0
+        run: |
+          git clone --depth 1 --branch 1.5.0 \
+            https://github.com/dortania/OpenCore-Legacy-Patcher.git oclp
+
+      - name: Install dependencies
+        working-directory: oclp
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build OpenCore
+        working-directory: oclp
+        run: |
+          python OpenCore-Patcher-GUI.command \
+            --build --model MacBookPro8,1
+
+      - name: Prepare USB boot files
+        run: |
+          set -euo pipefail
+
+          CONFIG=$(find oclp -path '*/EFI/OC/config.plist' \
+            -print -quit)
+
+          test -n "$CONFIG"
+
+          ROOT=$(dirname "$(dirname "$(dirname "$CONFIG")")")
+
+          mkdir -p usb-files
+          cp -R "$ROOT/EFI" usb-files/
+
+          if [ -d "$ROOT/System" ]; then
+            cp -R "$ROOT/System" usb-files/
+          fi
+
+          if [ -f "$ROOT/boot.efi" ]; then
+            cp "$ROOT/boot.efi" usb-files/
+          fi
+
+          test -f usb-files/EFI/BOOT/BOOTx64.efi
+          test -f usb-files/EFI/OC/OpenCore.efi
+          test -f usb-files/EFI/OC/config.plist
+
+          plutil -lint usb-files/EFI/OC/config.plist
+
+      - name: Upload OpenCore files
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacBook81-Monterey-OpenCore
+          path: usb-files/
+          if-no-files-found: error
+          retention-days: 7

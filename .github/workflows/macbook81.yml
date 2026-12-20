@@ -1,0 +1,159 @@
+# OpenCore USB boot files for a 13-inch 2011 MacBook Pro.
+# Run manually in a dedicated GitHub repository. No secrets, local disks
+# or recovery files are required. The Tahoe version is experimental.
+name: Build MacBookPro8-1 USB files
+'on':
+  workflow_dispatch:
+    inputs:
+      method:
+        description: If the first method fails, try the other one
+        type: choice
+        options:
+          - source
+          - package
+        default: source
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      MODEL: MacBookPro8,1
+      OCLP_TAG: 3.0.0-rc.5
+      OCLP_COMMIT: e2107e05d9ce574e9ac3fd8b223e20a2edb7ba53
+    steps:
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Build from the official OCLP source
+        if: inputs.method == 'source'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$OCLP_TAG" --recurse-submodules \
+            https://github.com/dortania/OpenCore-Legacy-Patcher.git patcher
+          cd patcher
+          test "$(git rev-parse HEAD)" = "$OCLP_COMMIT"
+          python -m venv "$RUNNER_TEMP/oclp-env"
+          source "$RUNNER_TEMP/oclp-env/bin/activate"
+          python -m pip install --disable-pip-version-check -r requirements.txt
+          python OpenCore-Patcher-GUI.command --build --model "$MODEL"
+
+      - name: Alternative build with the official packaged application
+        if: inputs.method == 'package'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir patcher
+          cd patcher
+          python - <<'PY'
+          import hashlib, json, os, urllib.request as web
+          tag = os.environ["OCLP_TAG"]
+          repo = "dortania/OpenCore-Legacy-Patcher"
+          name = "OpenCore-Patcher.pkg"
+          with web.urlopen(f"https://api.github.com/repos/{repo}/releases/tags/{tag}",timeout=45) as response:
+              release = json.load(response)
+          asset, = [a for a in release["assets"] if a["name"] == name]
+          url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
+          if asset["browser_download_url"] != url or release["tag_name"] != tag:
+              raise SystemExit("Release mismatch")
+          digest = hashlib.sha256()
+          with web.urlopen(url,timeout=120) as incoming, open(name,"xb") as out:
+              while data := incoming.read(1024*1024):
+                  digest.update(data)
+                  out.write(data)
+          if asset.get("digest") != "sha256:"+digest.hexdigest() or os.stat(name).st_size != asset["size"]:
+              raise SystemExit("Package verification failed. Try source mode.")
+          PY
+          pkgutil --expand-full OpenCore-Patcher.pkg expanded
+          exe="$(find "$PWD/expanded" -type f -path '*/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher' -print -quit)"
+          test -n "$exe" && test -x "$exe" || { echo 'App missing. Try source mode.'; exit 1; }
+          "$exe" --build --model "$MODEL"
+
+      - name: Check target and stage only OpenCore boot files
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, plistlib, shutil
+          P = pathlib.Path
+          model = os.environ["MODEL"]
+          roots = [P.cwd(), P.home()/"Library"/"Application Support"/"Dortania",
+                   P("/Users/Shared"), P("/Library/Application Support/Dortania"),
+                   P(os.environ["TMPDIR"])]
+          found = set()
+          for root in roots:
+              if not root.is_dir():
+                  continue
+              for d, sub, files in os.walk(root):
+                  if "config.plist" not in files or "OpenCore.efi" not in files:
+                      continue
+                  oc = P(d)
+                  if oc.name != "OC" or oc.parent.name != "EFI":
+                      continue
+                  with (oc/"config.plist").open("rb") as f:
+                      cfg = plistlib.load(f)
+                  revision = cfg.get("#Revision", {})
+                  target = revision.get("Original-Model")
+                  print("Checking generated target:",target)
+                  if target == model and not revision.get("Hardware-Probe"):
+                      found.add(oc.parent.parent.resolve())
+          if len(found) != 1:
+              raise SystemExit(f"Expected one external {model} build, found {len(found)}. Try the other build method.")
+          base = found.pop()
+          oc = base/"EFI"/"OC"
+          cfg = plistlib.loads((oc/"config.plist").read_bytes())
+          def require(path):
+              if not path.is_file() or not path.stat().st_size:
+                  raise SystemExit(f"Missing required file: {path.name}")
+          for section, group, key, folder in [
+              ("Kernel","Add","BundlePath","Kexts"), ("ACPI","Add","Path","ACPI"),
+              ("UEFI","Drivers","Path","Drivers"), ("Misc","Tools","Path","Tools")]:
+              for entry in cfg[section][group]:
+                  if not entry.get("Enabled"):
+                      continue
+                  file = oc/folder/entry[key].replace(chr(92),"/")
+                  if folder == "Kexts":
+                      for k in ("PlistPath","ExecutablePath"):
+                          if entry[k]:
+                              require(file/entry[k])
+                  else:
+                      require(file)
+          dest = P("usb-files")
+          dest.mkdir()
+          for name in ["EFI","System","boot.efi"]:
+              src = base/name
+              if not src.exists():
+                  continue
+              if src.is_symlink() or (src.is_dir() and any(p.is_symlink() for p in src.rglob("*"))):
+                  raise SystemExit("Unexpected link in output")
+              if src.is_dir():
+                  shutil.copytree(src,dest/name)
+              else:
+                  shutil.copy2(src,dest/name)
+          require(dest/"EFI"/"OC"/"OpenCore.efi")
+          require(dest/"EFI"/"OC"/"config.plist")
+          fallback = dest/"EFI"/"BOOT"/"BOOTX64.EFI"
+          apple = dest/"System"/"Library"/"CoreServices"/"boot.efi"
+          if not fallback.exists():
+              require(apple)
+              fallback.parent.mkdir(exist_ok=True)
+              shutil.copy2(apple,fallback)
+          require(fallback)
+          print(f"Staged {model} boot files. A physical boot test is still required.")
+          PY
+
+      - name: Save USB boot files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: MacBook81-USB
+          path: usb-files/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2

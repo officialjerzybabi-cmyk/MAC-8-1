@@ -31,19 +31,42 @@ jobs:
       - name: Build OpenCore
         working-directory: oclp
         run: |
-          python OpenCore-Patcher-GUI.command \
+          python -u OpenCore-Patcher-GUI.command \
             --build --model MacBookPro8,1
 
-      - name: Prepare USB boot files
+      - name: Locate and prepare USB files
+        shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
 
-          CONFIG=$(find oclp -path '*/EFI/OC/config.plist' \
-            -print -quit)
+          echo "Searching for generated OpenCore files"
 
-          test -n "$CONFIG"
+          find "$GITHUB_WORKSPACE" \
+            \( -name config.plist \
+            -o -name OpenCore.efi \
+            -o -name BOOTx64.efi \) -print
 
-          ROOT=$(dirname "$(dirname "$(dirname "$CONFIG")")")
+          ROOT=""
+
+          while IFS= read -r CONFIG; do
+            CANDIDATE="$(dirname "$(dirname "$(dirname "$CONFIG")")")"
+
+            if [ -f "$CANDIDATE/EFI/OC/OpenCore.efi" ] &&
+               [ -f "$CANDIDATE/EFI/BOOT/BOOTx64.efi" ]; then
+              ROOT="$CANDIDATE"
+              break
+            fi
+          done < <(find "$GITHUB_WORKSPACE" \
+            -type f -path '*/EFI/OC/config.plist')
+
+          if [ -z "$ROOT" ]; then
+            echo "::error::No complete generated OpenCore EFI found"
+            find "$GITHUB_WORKSPACE/oclp" \
+              -maxdepth 4 -type d -print
+            exit 1
+          fi
+
+          echo "Located OpenCore at: $ROOT"
 
           mkdir -p usb-files
           cp -R "$ROOT/EFI" usb-files/
@@ -56,11 +79,22 @@ jobs:
             cp "$ROOT/boot.efi" usb-files/
           fi
 
-          test -f usb-files/EFI/BOOT/BOOTx64.efi
-          test -f usb-files/EFI/OC/OpenCore.efi
-          test -f usb-files/EFI/OC/config.plist
+          for FILE in \
+            EFI/BOOT/BOOTx64.efi \
+            EFI/OC/OpenCore.efi \
+            EFI/OC/config.plist
+          do
+            if [ ! -f "usb-files/$FILE" ]; then
+              echo "::error::Missing $FILE"
+              exit 1
+            fi
+            echo "Verified: $FILE"
+          done
 
           plutil -lint usb-files/EFI/OC/config.plist
+
+          echo "USB files prepared successfully"
+          du -sh usb-files
 
       - name: Upload OpenCore files
         uses: actions/upload-artifact@v4

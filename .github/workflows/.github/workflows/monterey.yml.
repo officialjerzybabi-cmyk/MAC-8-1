@@ -1,0 +1,52 @@
+name: Build MacBook81 Monterey Recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Download OpenCore recovery utility
+        run: |
+          git clone --depth 1 \
+            https://github.com/acidanthera/OpenCorePkg.git
+
+      - name: Download macOS Monterey Recovery
+        run: |
+          set -euo pipefail
+          cd OpenCorePkg/Utilities/macrecovery
+
+          python3 macrecovery.py \
+            -b Mac-E43C1C25D4880AD6 \
+            -m 00000000000000000 \
+            download
+
+      - name: Prepare recovery files
+        run: |
+          set -euo pipefail
+
+          mkdir -p usb-files/com.apple.recovery.boot
+
+          find OpenCorePkg/Utilities/macrecovery \
+            -type f \
+            \( -name "*.dmg" -o -name "*.chunklist" \) \
+            -exec cp {} usb-files/com.apple.recovery.boot/ \;
+
+          test -n "$(find usb-files -name '*.dmg' -size +0c)"
+          test -n "$(find usb-files -name '*.chunklist' -size +0c)"
+
+          du -sh usb-files
+
+      - name: Upload Monterey recovery
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacBook81-Monterey-Recovery
+          path: usb-files/
+          if-no-files-found: error
+          retention-days: 2
